@@ -118,6 +118,13 @@ jobs:
     permissions:
       # cargo-release commits the version bump, tags it and pushes both.
       contents: write
+    # Put CARGO_REGISTRY_TOKEN on this environment rather than on the
+    # repository, so it exists only for this job: no other job, and no
+    # pull-request build, can reach it even if one is edited to try. Create it
+    # under Settings -> Environments, add the secret there, and — if you want a
+    # human in the loop before anything reaches crates.io — add yourself as a
+    # required reviewer and restrict it to the `main` branch.
+    environment: crates-io
     env:
       # A semver requirement, not an exact release: `^0.25` is the line whose
       # command-line surface this job is written against.
@@ -155,9 +162,12 @@ jobs:
 
       - name: Run cargo-release
         env:
-          # Required to publish. Without it `cargo release` fails at the publish
-          # step, after the commit and tag have already been made — set the
-          # secret, or set `publish = false` in release.toml.
+          # Scoped to this one step: no other step in the job can read it, and
+          # neither can anything it shells out to. cargo-release's step order is
+          # version, commit, publish, tag, push — publish comes before the tag
+          # and the push, so a missing or rejected token stops the release with
+          # a local version-bump commit and nothing tagged or pushed.
+          # Set `publish = false` in release.toml to tag without publishing.
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           LEVEL: ${{ inputs.level }}
           DRY_RUN: ${{ inputs.dry_run }}
