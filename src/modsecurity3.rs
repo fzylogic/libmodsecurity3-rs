@@ -4,7 +4,8 @@ use std::ffi::{CStr, c_void};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use crate::error::{Error, Result, cstring};
 use crate::ffi;
@@ -24,14 +25,25 @@ struct LogCallbackCell {
     callback: Option<Box<LogCallback>>,
 }
 
-/// The one `modsecurity::ModSecurity` object this process will ever have.
-///
-/// `NonNull` is not `Send`/`Sync`, so it is wrapped. Writing to the engine
-/// happens only under `&mut ModSecurity`; everything else reads.
-struct SharedEngine(NonNull<ffi::ModSecurity>);
+/// The first libmodsecurity release whose shared collection store locks its
+/// readers as well as its writers (upstream PR #3216, in 3.0.13).
+const FIRST_CONCURRENT_RELEASE: (u32, u32, u32) = (3, 0, 13);
 
-// SAFETY: the pointer is created once, never freed, and libmodsecurity's own
-// connectors share a single engine across every worker thread.
+/// The one `modsecurity::ModSecurity` object this process will ever have.
+pub(crate) struct SharedEngine {
+    raw: NonNull<ffi::ModSecurity>,
+    /// `msc_who_am_i()`, copied once during initialisation.
+    banner: String,
+    /// Whether transactions must evaluate one at a time; see
+    /// [`ModSecurity::serialises_evaluation`].
+    serialise_evaluation: bool,
+}
+
+// SAFETY: the pointer is created once and never freed. After initialisation
+// the only write to the C++ object is `msc_set_connector_info`, which is
+// excluded from every transaction by `CONNECTOR` (see `set_connector_info`).
+// The banner was produced before the engine was published, so the lazily
+// filled `m_whoami` is never written again.
 unsafe impl Send for SharedEngine {}
 // SAFETY: see above.
 unsafe impl Sync for SharedEngine {}
@@ -39,7 +51,11 @@ unsafe impl Sync for SharedEngine {}
 static ENGINE: OnceLock<Option<SharedEngine>> = OnceLock::new();
 
 /// Returns the process-wide engine, creating it on first use.
-fn shared_engine() -> Result<NonNull<ffi::ModSecurity>> {
+///
+/// Anything that calls into libmodsecurity should go through this first: the
+/// engine's constructor is what runs `curl_global_init()` and
+/// `xmlInitParser()`, which the rule parser and `SecRemoteRules` rely on.
+pub(crate) fn shared_engine() -> Result<&'static SharedEngine> {
     let engine = ENGINE.get_or_init(|| {
         // SAFETY: takes no arguments and has no preconditions. `OnceLock`
         // guarantees this runs exactly once, which matters because
@@ -55,13 +71,73 @@ fn shared_engine() -> Result<NonNull<ffi::ModSecurity>> {
         // the signature `ModSecLogCb` requires.
         unsafe { ffi::msc_set_log_cb(raw.as_ptr(), Some(log_trampoline)) };
 
-        Some(SharedEngine(raw))
+        // `ModSecurity::whoAmI()` fills its `m_whoami` member on first call,
+        // and every transaction that writes a JSON audit log calls it. Calling
+        // it here, before any other thread can see the engine, means every
+        // later call only reads.
+        //
+        // SAFETY: `raw` is live and not yet shared. The returned pointer
+        // belongs to `m_whoami`, which nothing writes again; the bytes are
+        // copied out before this closure returns.
+        let ptr = unsafe { ffi::msc_who_am_i(raw.as_ptr()) };
+        let banner = if ptr.is_null() {
+            String::new()
+        } else {
+            // SAFETY: non-NULL and NUL-terminated, and not mutated during the
+            // copy.
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        // An unrecognised banner is treated as an old release: serialising
+        // costs throughput, guessing wrong costs memory safety.
+        let serialise_evaluation =
+            parse_version(&banner).is_none_or(|version| version < FIRST_CONCURRENT_RELEASE);
+
+        Some(SharedEngine {
+            raw,
+            banner,
+            serialise_evaluation,
+        })
     });
 
-    engine
-        .as_ref()
-        .map(|e| e.0)
-        .ok_or(Error::NullHandle("msc_init"))
+    engine.as_ref().ok_or(Error::NullHandle("msc_init"))
+}
+
+/// Extracts `(major, minor, patch)` from a banner such as
+/// `"ModSecurity v3.0.12 (Linux)"`.
+fn parse_version(banner: &str) -> Option<(u32, u32, u32)> {
+    let (_, rest) = banner.split_once(" v")?;
+    let version = rest
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    let mut parts = version.split('.').map(|part| part.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// The connector string most recently written to the engine.
+///
+/// Held across the write in `set_connector_info` and across sealing in
+/// [`seal_connector_info`], so a write can never overlap a transaction.
+static CONNECTOR: Mutex<Option<String>> = Mutex::new(None);
+
+/// Set, under `CONNECTOR`, once the first transaction is created. From then
+/// on the engine's connector string is read by transactions and never written.
+static CONNECTOR_SEALED: AtomicBool = AtomicBool::new(false);
+
+/// Fixes the connector string for the rest of the process.
+///
+/// Called before every transaction is created. Only the first call takes the
+/// lock; after that it is one atomic load.
+pub(crate) fn seal_connector_info() {
+    if CONNECTOR_SEALED.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = CONNECTOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    CONNECTOR_SEALED.store(true, Ordering::Release);
 }
 
 /// A handle to the ModSecurity engine.
@@ -83,10 +159,18 @@ fn shared_engine() -> Result<NonNull<ffi::ModSecurity>> {
 /// Two consequences follow, both of which only matter if you hold more than one
 /// handle at a time:
 ///
-/// * [`set_connector_info`](Self::set_connector_info) writes to shared state,
-///   so the most recent call wins.
+/// * [`set_connector_info`](Self::set_connector_info) writes to shared state.
+///   Set it once, at start-up: it is fixed from the first transaction onward.
 /// * [`set_log_callback`](Self::set_log_callback) is *per handle*: transactions
 ///   report to the callback of the handle that created them.
+///
+/// # Concurrency and the libmodsecurity version
+///
+/// libmodsecurity keeps persistent collections (`ip`, `global`, `resource`,
+/// `session`, `user`) in one store per engine. Before 3.0.13 that store did
+/// not lock its readers, so two transactions evaluating at once could race on
+/// it. On those releases this crate serialises evaluation process-wide; see
+/// [`serialises_evaluation`](Self::serialises_evaluation).
 ///
 /// # Example
 ///
@@ -103,16 +187,9 @@ fn shared_engine() -> Result<NonNull<ffi::ModSecurity>> {
 /// # Ok(()) }
 /// ```
 pub struct ModSecurity {
-    raw: NonNull<ffi::ModSecurity>,
+    engine: &'static SharedEngine,
     log: Box<LogCallbackCell>,
 }
-
-// SAFETY: the engine behind `raw` is shared and immutable after initialisation;
-// every call that writes to it takes `&mut self`, and the callback cell is
-// owned solely by this handle.
-unsafe impl Send for ModSecurity {}
-// SAFETY: see above.
-unsafe impl Sync for ModSecurity {}
 
 impl ModSecurity {
     /// Returns a handle to the engine, initialising it on first use.
@@ -123,7 +200,7 @@ impl ModSecurity {
     /// recorded, so later calls report it too rather than retrying.
     pub fn new() -> Result<Self> {
         Ok(Self {
-            raw: shared_engine()?,
+            engine: shared_engine()?,
             log: Box::new(LogCallbackCell { callback: None }),
         })
     }
@@ -131,18 +208,34 @@ impl ModSecurity {
     /// Identifies the host connector to ModSecurity, e.g. `"my-proxy/1.0"`.
     ///
     /// Recommended by upstream; it appears in audit logs. This writes to
-    /// process-wide state shared by every handle.
+    /// process-wide state shared by every handle, which transactions read, so
+    /// it can only change until the first [`Transaction`](crate::Transaction)
+    /// is created anywhere in the process. Call it at start-up.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InteriorNul`] if `connector` contains a NUL byte.
+    /// Returns [`Error::InteriorNul`] if `connector` contains a NUL byte, or
+    /// [`Error::ConnectorInfoLocked`] if a transaction has already been
+    /// created and `connector` differs from the value already set.
     pub fn set_connector_info(&mut self, connector: &str) -> Result<()> {
         let c = cstring(connector, "connector")?;
-        // SAFETY: `self.raw` is the live engine, `c` outlives the call, and the
-        // callee copies the string into a `std::string`. `&mut self` keeps this
-        // write exclusive with respect to every transaction, which borrows the
-        // handle.
-        unsafe { ffi::msc_set_connector_info(self.raw.as_ptr(), c.as_ptr()) };
+        let mut current = CONNECTOR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if CONNECTOR_SEALED.load(Ordering::Acquire) {
+            return if current.as_deref() == Some(connector) {
+                Ok(())
+            } else {
+                Err(Error::ConnectorInfoLocked)
+            };
+        }
+        // SAFETY: `self.engine.raw` is the live engine, `c` outlives the call,
+        // and the callee copies the string into a `std::string`. No
+        // transaction exists yet — `CONNECTOR_SEALED` is clear — and none can
+        // be created until `current` is released, so nothing reads the string
+        // concurrently. Concurrent writers are excluded by the same lock.
+        unsafe { ffi::msc_set_connector_info(self.engine.raw.as_ptr(), c.as_ptr()) };
+        *current = Some(connector.to_owned());
         Ok(())
     }
 
@@ -160,17 +253,24 @@ impl ModSecurity {
     /// `"ModSecurity v3.0.12 (Linux)"`.
     #[must_use]
     pub fn who_am_i(&self) -> String {
-        // SAFETY: `self.raw` is the live engine. The returned pointer belongs
-        // to its `m_whoami` member, which is only written during construction;
-        // the bytes are copied out before returning.
-        let ptr = unsafe { ffi::msc_who_am_i(self.raw.as_ptr()) };
-        if ptr.is_null() {
-            return String::new();
-        }
-        // SAFETY: non-NULL and NUL-terminated, and not mutated during the copy.
-        unsafe { CStr::from_ptr(ptr) }
-            .to_string_lossy()
-            .into_owned()
+        self.engine.banner.clone()
+    }
+
+    /// Whether transactions evaluate one at a time, process-wide.
+    ///
+    /// `true` when the linked libmodsecurity is older than 3.0.13, or reports
+    /// a version this crate cannot parse. Those releases read persistent
+    /// collections without a lock (fixed upstream in PR #3216), so evaluating
+    /// two transactions at once is a data race whenever a rule uses `initcol`,
+    /// `setsid`, `setuid` or a `global`/`ip`/`resource`/`session`/`user`
+    /// variable — as the OWASP Core Rule Set does. Every libmodsecurity call a
+    /// [`Transaction`](crate::Transaction) makes then holds one process-wide
+    /// lock. Rule parsing is unaffected.
+    ///
+    /// Upgrade libmodsecurity to 3.0.13 or later to evaluate concurrently.
+    #[must_use]
+    pub fn serialises_evaluation(&self) -> bool {
+        self.engine.serialise_evaluation
     }
 
     /// Registers a callback for libmodsecurity's log output.
@@ -181,7 +281,14 @@ impl ModSecurity {
     ///
     /// The callback runs on whichever thread is evaluating a transaction, so it
     /// must be `Send + Sync`. A panic inside it is caught at the FFI boundary
-    /// and discarded rather than unwinding into C++.
+    /// and discarded rather than unwinding into C++. It must not drive a
+    /// transaction itself: where [evaluation is
+    /// serialised](Self::serialises_evaluation) it runs under the evaluation
+    /// lock, and doing so deadlocks.
+    ///
+    /// Without a callback, log output is discarded. (libmodsecurity's own
+    /// default, printing to standard error, is not available: the crate
+    /// installs its dispatcher once, for every handle.)
     ///
     /// # What arrives here
     ///
@@ -223,13 +330,13 @@ impl ModSecurity {
         if let Some(Some(engine)) = ENGINE.get() {
             // SAFETY: the caller guarantees nothing else refers to the engine
             // or to libxml2, and that this runs once.
-            unsafe { ffi::msc_cleanup(engine.0.as_ptr()) };
+            unsafe { ffi::msc_cleanup(engine.raw.as_ptr()) };
         }
     }
 
     /// Raw engine pointer, for [`Transaction`](crate::Transaction).
     pub(crate) fn as_ptr(&self) -> *mut ffi::ModSecurity {
-        self.raw.as_ptr()
+        self.engine.raw.as_ptr()
     }
 
     /// Address of this handle's pinned callback cell, passed to C as
@@ -246,6 +353,7 @@ impl fmt::Debug for ModSecurity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModSecurity")
             .field("who_am_i", &self.who_am_i())
+            .field("serialises_evaluation", &self.serialises_evaluation())
             .field("log_callback", &self.log.callback.is_some())
             .finish()
     }
@@ -278,4 +386,37 @@ unsafe extern "C" fn log_trampoline(data: *mut c_void, msg: *const c_void) {
         let bytes = unsafe { CStr::from_ptr(msg.cast::<std::ffi::c_char>()) }.to_bytes();
         callback(bytes);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_version;
+
+    #[test]
+    fn parses_release_banners() {
+        assert_eq!(
+            parse_version("ModSecurity v3.0.12 (Linux)"),
+            Some((3, 0, 12))
+        );
+        assert_eq!(
+            parse_version("ModSecurity v3.0.13 (Apple)"),
+            Some((3, 0, 13))
+        );
+        assert_eq!(
+            parse_version("ModSecurity v3.1.0-rc1 (Linux)"),
+            Some((3, 1, 0))
+        );
+        assert!((3, 0, 12) < super::FIRST_CONCURRENT_RELEASE);
+        assert!((3, 0, 13) >= super::FIRST_CONCURRENT_RELEASE);
+        assert!((3, 1, 0) > super::FIRST_CONCURRENT_RELEASE);
+    }
+
+    #[test]
+    fn rejects_what_it_cannot_read() {
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("ModSecurity"), None);
+        assert_eq!(parse_version("ModSecurity v3.0 (Linux)"), None);
+        assert_eq!(parse_version("ModSecurity vX.Y.Z"), None);
+        assert_eq!(parse_version("ModSecurity v99999999999.0.0"), None);
+    }
 }

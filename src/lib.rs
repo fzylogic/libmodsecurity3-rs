@@ -32,9 +32,9 @@
 //!
 //! # Working around libmodsecurity
 //!
-//! Two upstream behaviours make the C API unsound to wrap literally. Both are
-//! reachable from ordinary safe code, so the crate designs around them rather
-//! than documenting them as caveats.
+//! Several upstream behaviours make the C API unsound to wrap literally. All
+//! are reachable from ordinary safe code, so the crate designs around them
+//! rather than documenting them as caveats.
 //!
 //! * **The engine destructor is process-global.** `~ModSecurity()` calls
 //!   libxml2's `xmlCleanupParser()`, which frees state shared by every libxml2
@@ -46,8 +46,19 @@
 //! * **The SecLang parser has global state.** Parsing two rule sets at once
 //!   interleaves their diagnostics and corrupts the heap. [`Rules`] serialises
 //!   construction, parsing and destruction behind one process-wide lock.
-//!   Evaluation stays lock-free, so concurrent request inspection — the hot
-//!   path, and the model libmodsecurity's own connectors use — is unaffected.
+//!   Evaluation is not affected by this lock.
+//! * **The engine has lazily written and shared strings.** Its version banner
+//!   is filled on first use and its connector string can be rewritten at any
+//!   time, while transactions read both when writing an audit log. The crate
+//!   fills the banner before publishing the engine, and fixes the connector
+//!   string once the first [`Transaction`] exists; see
+//!   [`ModSecurity::set_connector_info`].
+//! * **Before 3.0.13, shared collections are not thread-safe.** Persistent
+//!   collections (`ip`, `global`, …) lock their writers but not their readers,
+//!   so two transactions evaluating at once race. On those releases every
+//!   transaction call into the library holds one process-wide lock; on 3.0.13
+//!   and later evaluation runs concurrently, the model libmodsecurity's own
+//!   connectors use. See [`ModSecurity::serialises_evaluation`].
 //!
 //! # What it cannot guarantee
 //!

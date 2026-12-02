@@ -62,10 +62,16 @@ unsafe impl Sync for Rules {}
 impl Rules {
     /// Creates an empty rules set.
     ///
+    /// This initialises the process-wide engine first, if nothing has yet: the
+    /// engine's constructor runs the global set-up (`curl_global_init()`,
+    /// `xmlInitParser()`) that rule loading and `SecRemoteRules` rely on.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::NullHandle`] if `msc_create_rules_set()` fails.
+    /// Returns [`Error::NullHandle`] if `msc_init()` or
+    /// `msc_create_rules_set()` fails.
     pub fn new() -> Result<Self> {
+        crate::modsecurity3::shared_engine()?;
         let _guard = parser_lock();
         // SAFETY: no preconditions; serialised against every other rule-set
         // call by `_guard`.

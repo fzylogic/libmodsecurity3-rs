@@ -17,13 +17,14 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # reachable" is not an error: the engine is a deliberate process-wide singleton
 # that is never freed (see src/modsecurity3).
 
-# tests/crs.rs loads the OWASP Core Rule Set, whose regexes send PCRE2's JIT
-# down vectorised paths that Memcheck misreads. That needs a suppression too
-# blunt to apply everywhere, so it is scoped to this one binary; see
+# tests/crs.rs loads the OWASP Core Rule Set, and tests/concurrency.rs
+# matches collection keys and values with regexes; both send PCRE2's JIT down
+# vectorised paths that Memcheck misreads. That needs a suppression too blunt
+# to apply everywhere, so it is scoped to those two binaries; see
 # valgrind-pcre2-jit.supp for what it hides and why.
 extra_supp=()
 case $(basename -- "${1:-}") in
-crs-*) extra_supp=(--suppressions="$root/valgrind-pcre2-jit.supp") ;;
+crs-* | concurrency-*) extra_supp=(--suppressions="$root/valgrind-pcre2-jit.supp") ;;
 esac
 
 exec valgrind \

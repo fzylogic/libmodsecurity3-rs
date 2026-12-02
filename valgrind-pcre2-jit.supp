@@ -1,10 +1,12 @@
-# Valgrind suppressions for PCRE2's JIT — applied ONLY to the CRS test binary.
+# Valgrind suppressions for PCRE2's JIT — applied ONLY to the CRS and
+# concurrency test binaries, whose rules run regexes.
 #
 # Kept out of valgrind.supp, and switched on per-binary by
 # scripts/valgrind-runner.sh, because the single entry below is unavoidably
 # broad: it can only match on unsymbolised frames, so it would also hide a real
 # 16-byte invalid read in libmodsecurity or in this crate. Confining it to
-# tests/crs.rs keeps every other test binary checked at full strength.
+# tests/crs.rs and tests/concurrency.rs keeps every other test binary checked
+# at full strength.
 #
 # What it hides, and why that is not a bug:
 #

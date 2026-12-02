@@ -1,6 +1,6 @@
 [package]
 name = "libmodsecurity3-rs"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Experimental Rust bindings to libmodsecurity v3 (ModSecurity's C API)"
