@@ -347,7 +347,12 @@ fn api_surface_raises_no_memcheck_errors() {
     let before = valgrind::count_errors();
 
     let mut ms = ModSecurity::new().unwrap();
-    ms.set_connector_info("memcheck/0.1").unwrap();
+    // Fixed once any transaction exists, and other tests in this binary may
+    // already have created one; either outcome exercises the FFI path.
+    match ms.set_connector_info("memcheck/0.1") {
+        Ok(()) | Err(modsecurity::Error::ConnectorInfoLocked) => {}
+        Err(other) => panic!("unexpected {other:?}"),
+    }
     ms.set_log_callback(|msg: &[u8]| {
         std::hint::black_box(msg.len());
     });

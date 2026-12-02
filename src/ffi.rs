@@ -44,7 +44,8 @@ pub struct Transaction {
 pub struct ModSecurityIntervention {
     /// HTTP status code the server should return.
     pub status: c_int,
-    /// Milliseconds the server should stall for (`pause` action).
+    /// Milliseconds the server should stall for. Never set by libmodsecurity
+    /// v3, which rejects the `pause` action at parse time.
     pub pause: c_int,
     /// `strdup`ed redirect target, or `NULL`.
     pub url: *mut c_char,

@@ -33,6 +33,18 @@ pub enum Error {
     /// A libmodsecurity call reported failure (returned `0`) without raising an
     /// intervention. The payload names the C function.
     Failed(&'static str),
+
+    /// [`ModSecurity::set_connector_info`](crate::ModSecurity::set_connector_info)
+    /// was asked to change the connector string after a transaction had been
+    /// created.
+    ///
+    /// Transactions read the string while writing the audit log, so it is
+    /// fixed from the first transaction onward. Setting it again to the value
+    /// it already holds is not an error.
+    ConnectorInfoLocked,
+
+    /// Reading a file failed. The payload is the kind of I/O error.
+    Io(std::io::ErrorKind),
 }
 
 impl fmt::Display for Error {
@@ -45,6 +57,10 @@ impl fmt::Display for Error {
             }
             Self::InvalidPath => f.write_str("path is not representable as a C string"),
             Self::Failed(func) => write!(f, "{func}() failed"),
+            Self::ConnectorInfoLocked => f.write_str(
+                "connector information cannot change once a transaction has been created",
+            ),
+            Self::Io(kind) => write!(f, "I/O error: {kind}"),
         }
     }
 }

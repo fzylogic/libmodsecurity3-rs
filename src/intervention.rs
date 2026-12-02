@@ -17,7 +17,11 @@ use crate::ffi;
 pub struct Intervention {
     /// HTTP status code to return, e.g. `403`.
     pub status: i32,
-    /// Milliseconds the server should stall before responding (`pause` action).
+    /// Milliseconds the server should stall before responding.
+    ///
+    /// Always `0` with libmodsecurity v3: its parser rejects the `pause`
+    /// action ("Pause is not yet supported"), and `msc_intervention` never
+    /// copies this field. It is kept for fidelity with the C struct.
     pub pause: i32,
     /// Redirect target set by the `redirect` action, if any.
     pub url: Option<String>,

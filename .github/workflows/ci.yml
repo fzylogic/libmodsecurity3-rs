@@ -2,7 +2,7 @@ name: CI
 
 # Tests run on every push to main and on every pull request. A release is never
 # automatic: it happens only when someone starts this workflow by hand from the
-# Actions tab and picks a version level, and even then only after all three
+# Actions tab and picks a version level, and even then only after all four
 # test jobs below have gone green on that same commit.
 on:
   push:
@@ -90,6 +90,39 @@ jobs:
       - name: Check
         run: cargo check --all-targets
 
+  static:
+    name: Static link
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+
+      # libmodsecurity-dev depends on nothing but the shared library, so a
+      # static link needs the development package of every library
+      # modsecurity.pc lists, plus PCRE2, which the 3.0.12 .pc file omits and
+      # build.rs detects from the archive.
+      - name: Install libmodsecurity's link dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends \
+            pkgconf libcurl4-gnutls-dev libgeoip-dev libmaxminddb-dev \
+            libxml2-dev liblua5.3-dev libfuzzy-dev libyajl-dev libpcre2-dev
+
+      - name: Test, with libmodsecurity linked statically
+        env:
+          MODSECURITY_STATIC: "1"
+        run: |
+          set -euo pipefail
+          cargo test --test integration
+          # A dynamic link would also pass the tests; make sure it is not one.
+          bin=$(cargo test --test integration --no-run --message-format=json \
+            | grep -o '"executable":"[^"]*"' | cut -d'"' -f4)
+          if ldd "$bin" | grep libmodsecurity; then
+            echo "::error::$bin is dynamically linked to libmodsecurity" >&2
+            exit 1
+          fi
+
   valgrind:
     name: Memcheck
     runs-on: ubuntu-latest
@@ -109,10 +142,10 @@ jobs:
 
   release:
     name: Release
-    # The gate the request asks for: cargo-release runs only if all three test
+    # The gate the request asks for: cargo-release runs only if all four test
     # jobs succeeded. `needs` already implies that — a failed dependency skips
     # this job — so there is no `always()` escape hatch here on purpose.
-    needs: [test, msrv, valgrind]
+    needs: [test, msrv, static, valgrind]
     if: github.event_name == 'workflow_dispatch' && inputs.level != 'none'
     runs-on: ubuntu-latest
     permissions:
